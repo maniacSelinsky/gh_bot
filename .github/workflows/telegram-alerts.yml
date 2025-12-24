@@ -1,0 +1,164 @@
+name: GitHub Telegram Alert Bot
+
+on:
+  push:
+    # Triggers on commits to any branch
+    # Modify this array to restrict to specific branches if needed
+    branches:
+      - '**'
+  create:
+    # Triggers on branch/tag creation
+
+jobs:
+  notify-telegram:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2 # Needed to calculate diff stats
+
+      - name: Gather event metadata
+        id: metadata
+        run: |
+          echo "repository=${{ github.repository }}" >> $GITHUB_OUTPUT
+          echo "actor=${{ github.actor }}" >> $GITHUB_OUTPUT
+          echo "ref_name=${{ github.ref_name }}" >> $GITHUB_OUTPUT
+          echo "event_name=${{ github.event_name }}" >> $GITHUB_OUTPUT
+
+          # Determine action type
+          if [[ "${{ github.event_name }}" == "create" && "${{ github.event.ref_type }}" == "branch" ]]; then
+            echo "action_type=🌿 New Branch Created" >> $GITHUB_OUTPUT
+            echo "is_branch_creation=true" >> $GITHUB_OUTPUT
+          elif [[ "${{ github.event_name }}" == "push" ]]; then
+            echo "action_type=📝 New Commit" >> $GITHUB_OUTPUT
+            echo "is_branch_creation=false" >> $GITHUB_OUTPUT
+          else
+            echo "action_type=Unknown Action" >> $GITHUB_OUTPUT
+            echo "is_branch_creation=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Get commit stats (for push events)
+        id: commit_stats
+        if: github.event_name == 'push'
+        run: |
+          # Get the commit message
+          COMMIT_MSG=$(git log -1 --pretty=%B)
+          echo "commit_message<<EOF" >> $GITHUB_OUTPUT
+          echo "$COMMIT_MSG" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+          # Get additions and deletions
+          STATS=$(git diff --shortstat HEAD~1 HEAD 2>/dev/null || echo "0 files changed, 0 insertions(+), 0 deletions(-)")
+
+          # Parse additions
+          ADDITIONS=$(echo "$STATS" | grep -oE '[0-9]+ insertion' | grep -oE '[0-9]+' || echo "0")
+          if [ -z "$ADDITIONS" ]; then ADDITIONS="0"; fi
+
+          # Parse deletions
+          DELETIONS=$(echo "$STATS" | grep -oE '[0-9]+ deletion' | grep -oE '[0-9]+' || echo "0")
+          if [ -z "$DELETIONS" ]; then DELETIONS="0"; fi
+
+          echo "additions=$ADDITIONS" >> $GITHUB_OUTPUT
+          echo "deletions=$DELETIONS" >> $GITHUB_OUTPUT
+
+          # Get commit SHA (short)
+          echo "commit_sha=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+
+      - name: Summarize commit message (if needed)
+        id: summarize
+        if: github.event_name == 'push'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          COMMIT_MESSAGE: ${{ steps.commit_stats.outputs.commit_message }}
+        run: |
+          # Count sentences (rough approximation by counting periods, exclamation, question marks)
+          SENTENCE_COUNT=$(echo "$COMMIT_MESSAGE" | grep -oE '[.!?]' | wc -l)
+          WORD_COUNT=$(echo "$COMMIT_MESSAGE" | wc -w)
+
+          # If message is short enough, use as-is
+          if [ "$WORD_COUNT" -lt 50 ] && [ "$SENTENCE_COUNT" -le 5 ]; then
+            echo "summary<<EOF" >> $GITHUB_OUTPUT
+            echo "$COMMIT_MESSAGE" >> $GITHUB_OUTPUT
+            echo "EOF" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          # Otherwise, call Anthropic API to summarize
+          RESPONSE=$(curl -s https://api.anthropic.com/v1/messages \
+            -H "Content-Type: application/json" \
+            -H "x-api-key: $ANTHROPIC_API_KEY" \
+            -H "anthropic-version: 2023-06-01" \
+            -d "{
+              \"model\": \"claude-sonnet-4-20250514\",
+              \"max_tokens\": 150,
+              \"messages\": [{
+                \"role\": \"user\",
+                \"content\": \"Summarize the following git commit message in 2-3 concise sentences. Focus on what was changed and why. Do not include any preamble, just provide the summary directly.\n\nCommit message:\n$COMMIT_MESSAGE\"
+              }]
+            }")
+
+          # Extract the summary text from response
+          SUMMARY=$(echo "$RESPONSE" | jq -r '.content[0].text // "Unable to summarize commit message."')
+
+          echo "summary<<EOF" >> $GITHUB_OUTPUT
+          echo "$SUMMARY" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Send Telegram notification (Push/Commit)
+        if: github.event_name == 'push'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          MESSAGE="$( cat <<EOF
+          ${{ steps.metadata.outputs.action_type }}
+
+          📦 Repository: ${{ steps.metadata.outputs.repository }}
+          🌳 Branch: ${{ steps.metadata.outputs.ref_name }}
+          👤 Contributor: ${{ steps.metadata.outputs.actor }}
+          🔗 Commit: ${{ steps.commit_stats.outputs.commit_sha }}
+
+          📊 Changes:
+          ➕ Lines Added: ${{ steps.commit_stats.outputs.additions }}
+          ➖ Lines Removed: ${{ steps.commit_stats.outputs.deletions }}
+
+          📝 Summary:
+          ${{ steps.summarize.outputs.summary }}
+          EOF
+          )"
+
+          # Send to Telegram
+          curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -H "Content-Type: application/json" \
+            -d "{
+              \"chat_id\": \"${TELEGRAM_CHAT_ID}\",
+              \"text\": $(echo "$MESSAGE" | jq -Rs .),
+              \"parse_mode\": \"HTML\"
+            }"
+
+      - name: Send Telegram notification (Branch Creation)
+        if: github.event_name == 'create' && github.event.ref_type == 'branch'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          MESSAGE="$( cat <<EOF
+          ${{ steps.metadata.outputs.action_type }}
+
+          📦 Repository: ${{ steps.metadata.outputs.repository }}
+          🌿 New Branch: ${{ github.event.ref }}
+          👤 Created By: ${{ steps.metadata.outputs.actor }}
+          🔀 Base Ref: ${{ github.event.master_branch }}
+          EOF
+          )"
+
+          # Send to Telegram
+          curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -H "Content-Type: application/json" \
+            -d "{
+              \"chat_id\": \"${TELEGRAM_CHAT_ID}\",
+              \"text\": $(echo "$MESSAGE" | jq -Rs .),
+              \"parse_mode\": \"HTML\"
+            }"
